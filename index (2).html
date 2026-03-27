@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SQL Master</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #060c18; font-family: 'JetBrains Mono', monospace; }
+    textarea { transition: border-color 0.15s, box-shadow 0.15s; }
+    textarea:focus { border-color: #3b82f6 !important; box-shadow: 0 0 0 2px rgba(59,130,246,0.2) !important; }
+    button:hover:not(:disabled) { filter: brightness(1.15); transform: translateY(-1px); }
+    button:active:not(:disabled) { transform: translateY(0); }
+    button { transition: all 0.12s; }
+    ::-webkit-scrollbar { width: 4px; height: 4px; }
+    ::-webkit-scrollbar-track { background: #060c18; }
+    ::-webkit-scrollbar-thumb { background: #1e3a5f; border-radius: 4px; }
+    #root { min-height: 100vh; }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useRef, useEffect } = React;
+const MODEL = "claude-sonnet-4-20250514";
+
+const DB_SCHEMAS = {
+  world: `-- WORLD DB
+city(id INT, name TEXT, countrycode CHAR(3), district TEXT, population INT)
+country(code CHAR(3), name TEXT, continent TEXT, region TEXT, surfacearea REAL, indepyear SMALLINT, population INT, lifeexpectancy REAL, gnp NUMERIC, gnpold NUMERIC, localname TEXT, governmentform TEXT, headofstate TEXT, capital INT, code2 CHAR(2))
+countrylanguage(countrycode CHAR(3), language TEXT, isofficial BOOL, percentage REAL)`,
+  store: `-- STORE DB
+categories(category INT, categoryname VARCHAR(50))
+customers(customerid INT, firstname VARCHAR, lastname VARCHAR, email VARCHAR, phone VARCHAR, username VARCHAR, address1 VARCHAR, city VARCHAR, state VARCHAR, zip INT, country VARCHAR, region INT, creditcardtype INT, creditcard VARCHAR, age INT, income INT, gender VARCHAR)
+orders(orderid INT, orderdate DATE, customerid INT, netamount NUMERIC, tax NUMERIC, totalamount NUMERIC)
+orderlines(orderlineid INT, orderid INT, prod_id INT, quantity SMALLINT, orderdate DATE)
+products(prod_id INT, category INT, title VARCHAR, actor VARCHAR, price NUMERIC, special SMALLINT, common_prod_id INT)
+inventory(prod_id INT, quan_in_stock INT, sales INT)
+cust_hist(customerid INT, orderid INT, prod_id INT)`,
+  france: `-- FRANCE DB
+regions(id INT, code VARCHAR(4), capital VARCHAR(10), name TEXT)
+departments(id INT, code VARCHAR(4), capital VARCHAR(10), region VARCHAR(4), name TEXT)
+towns(id INT, code VARCHAR(6), article TEXT, name TEXT, department VARCHAR(4))`
+};
+
+const EXEC_ORDER = [
+  { n:1, clause:"FROM / JOIN",  color:"#a78bfa", why:"Which tables & rows exist" },
+  { n:2, clause:"WHERE",        color:"#60a5fa", why:"Filter rows — NO aliases, NO aggregates" },
+  { n:3, clause:"GROUP BY",     color:"#34d399", why:"Collapse rows into groups" },
+  { n:4, clause:"HAVING",       color:"#4ade80", why:"Filter groups — aggregates OK here" },
+  { n:5, clause:"SELECT",       color:"#fbbf24", why:"Evaluate columns & aliases — runs 5th!" },
+  { n:6, clause:"DISTINCT",     color:"#fb923c", why:"Remove duplicate rows" },
+  { n:7, clause:"ORDER BY",     color:"#f472b6", why:"Sort — CAN use aliases (SELECT already ran)" },
+  { n:8, clause:"LIMIT/OFFSET", color:"#94a3b8", why:"Cut to N rows" },
+];
+
+const PHASES = [
+  {
+    id:0, emoji:"🧠", name:"Query Flow",
+    why:"SQL runs in a completely different order than you write it. This mental model makes every other phase click faster.",
+    topics:`SQL logical execution order: FROM/JOIN → WHERE → GROUP BY → HAVING → SELECT → DISTINCT → ORDER BY → LIMIT.
+Why SELECT aliases can't be used in WHERE (SELECT runs 5th, WHERE runs 2nd).
+Why aggregates are illegal in WHERE but legal in HAVING.
+Why ORDER BY CAN use SELECT aliases. How JOINs interact with WHERE filters.
+Reading a broken query and pinpointing which execution step caused the error.
+Choosing WHERE vs HAVING. Subquery execution flow. Debugging wrong results using execution order logic.`
+  },
+  { id:1,  emoji:"🔍", name:"SELECT",     why:"Every query starts here — this is the grammar of data retrieval.",                         topics:"SELECT, FROM, WHERE, ORDER BY, LIMIT, DISTINCT, column aliases" },
+  { id:2,  emoji:"📊", name:"Aggregates", why:"Aggregates turn thousands of rows into the one number your boss actually wants.",          topics:"COUNT, SUM, AVG, MIN, MAX, GROUP BY, HAVING" },
+  { id:3,  emoji:"🔀", name:"Filtering",  why:"Precision filtering is what separates analysts from people still editing CSVs.",           topics:"BETWEEN, IN, NOT IN, LIKE, IS NULL, IS NOT NULL, AND, OR, NOT, wildcards" },
+  { id:4,  emoji:"🔗", name:"JOINs",      why:"Real data lives in multiple tables — JOINs bring it together without losing rows.",        topics:"INNER JOIN, LEFT JOIN, RIGHT JOIN, FULL OUTER JOIN, CROSS JOIN, SELF JOIN" },
+  { id:5,  emoji:"🎯", name:"Subqueries", why:"When your filter needs its own query to compute, subqueries let you nest logic cleanly.",  topics:"Scalar, correlated subqueries, EXISTS, NOT EXISTS, subquery in WHERE/FROM/SELECT" },
+  { id:6,  emoji:"🔄", name:"Set Ops",    why:"Combine result sets from different queries — essential for gap analysis and comparisons.", topics:"UNION, UNION ALL, INTERSECT, EXCEPT" },
+  { id:7,  emoji:"⚙️", name:"Functions",  why:"Clean, transform, and categorize your data without ever touching a spreadsheet.",          topics:"String/date functions, COALESCE, NULLIF, CAST, CASE WHEN THEN ELSE END" },
+  { id:8,  emoji:"🪟", name:"Window Fns", why:"Rank users, calculate running totals, compare to neighbors — this is real analytics SQL.", topics:"ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, PARTITION BY, OVER" },
+  { id:9,  emoji:"🧩", name:"CTEs",       why:"Break complex queries into readable steps — your future self will thank you.",             topics:"WITH clause, chaining CTEs, recursive CTEs, CTE vs subquery vs temp table" },
+  { id:10, emoji:"⚡", name:"Optimize",   why:"A 45-second query vs a 0.1-second query is the difference between useful and useless.",   topics:"EXPLAIN ANALYZE, indexes, avoiding SELECT *, efficient JOINs, query planning" },
+  { id:11, emoji:"💼", name:"BI Mode",    why:"This is what BI analysts actually do — turning SQL into business insights.",               topics:"KPIs, cohort analysis, YoY/MoM growth, running totals, churn, retention, funnel analysis, data modeling, star schema" }
+];
+
+const MASTERY_REQ=0.80, MIN_Q=8, BREAK_EVERY=20, SPIRAL_CHANCE=0.15;
+const WINS=["Locked in! 🔥","Nailed it! 🎯","Clean! 💪","Sharp! 💎","That's the mental model! 🧠","That's how it's done! ⚡","Exactly right! ✅","Solid work! 🏆"];
+
+const FALLBACK_Q={
+  question:"SQL executes clauses in a different order than you write them. What is the FIRST clause the database processes, and why does that matter?",
+  topic:"execution order — FROM first",difficulty:1,
+  correct_answer:"FROM (and JOIN) runs first. The database must identify which tables and rows exist before it can do anything else — filter, group, select, or sort.",
+  hint1:"Think about it logically: can you filter rows from a table you haven't identified yet?",
+  hint2:"The database needs the full row set before WHERE can eliminate any rows.",
+  explanation:"• FROM runs first — database identifies source table(s) and joins them\n• Only after FROM does WHERE get the rows to filter\n• This is why the order matters: no table = no rows = nothing to filter or select\n• Common mistake: forgetting JOIN runs here too, before WHERE filters anything"
+};
+
+const C={bg:"#060c18",bg2:"#080f1f",bg3:"#0c1629",bd:"#1a2d4a",bd2:"#1a3050",txt:"#e2e8f0",muted:"#475569",dim:"#374151",blue:"#3b82f6",green:"#4ade80",gdk:"#166534",amber:"#fbbf24",red:"#f87171",rdk:"#7f1d1d",purple:"#a78bfa"};
+const btn=(bg,color,border="none")=>({padding:"10px 22px",background:bg,color,border,borderRadius:"8px",cursor:"pointer",fontFamily:"inherit",fontSize:"13px",fontWeight:"bold"});
+
+function ApiKeyScreen({onKey}){
+  const [val,setVal]=useState(""); const [err,setErr]=useState(""); const [testing,setTesting]=useState(false);
+  async function go(){
+    const k=val.trim();
+    if(!k.startsWith("sk-ant-")){setErr("Key should start with sk-ant-");return;}
+    setTesting(true);setErr("");
+    try{
+      const r=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{"Content-Type":"application/json","x-api-key":k,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},body:JSON.stringify({model:MODEL,max_tokens:10,messages:[{role:"user",content:"hi"}]})});
+      if(r.status===401){setErr("Invalid key.");setTesting(false);return;}
+      onKey(k);
+    }catch{setErr("Connection error.");setTesting(false);}
+  }
+  return(
+    <div style={{minHeight:"100vh",background:C.bg,display:"flex",alignItems:"center",justifyContent:"center",padding:"20px"}}>
+      <div style={{background:C.bg2,border:`1px solid ${C.bd2}`,borderRadius:"16px",padding:"40px",maxWidth:"440px",width:"100%",textAlign:"center"}}>
+        <div style={{fontSize:"40px",marginBottom:"12px"}}>◈</div>
+        <div style={{fontSize:"20px",fontWeight:"bold",color:C.blue,letterSpacing:"3px",marginBottom:"6px"}}>SQL.MASTER</div>
+        <div style={{fontSize:"12px",color:C.muted,marginBottom:"28px",lineHeight:"1.7"}}>Paste your Anthropic API key to begin.<br/>Stays in memory only — never stored.</div>
+        <input type="password" value={val} onChange={e=>setVal(e.target.value)} onKeyDown={e=>e.key==="Enter"&&go()} placeholder="sk-ant-api03-..."
+          style={{width:"100%",background:"#04080e",border:`1px solid ${err?C.rdk:C.bd}`,borderRadius:"8px",padding:"12px",color:C.txt,fontFamily:"inherit",fontSize:"13px",outline:"none",marginBottom:"10px"}}/>
+        {err&&<div style={{color:C.red,fontSize:"11px",marginBottom:"10px"}}>{err}</div>}
+        <button onClick={go} disabled={!val.trim()||testing}
+          style={{...btn(val.trim()&&!testing?"#1d4ed8":"#0f172a",val.trim()&&!testing?"white":C.dim),width:"100%",marginBottom:"20px",opacity:val.trim()&&!testing?1:0.5,cursor:val.trim()&&!testing?"pointer":"not-allowed"}}>
+          {testing?"Verifying...":"Start Training →"}
+        </button>
+        <div style={{fontSize:"10px",color:C.dim,lineHeight:"1.8"}}>Get your key at <span style={{color:"#60a5fa"}}>console.anthropic.com</span><br/>Progress resets each session.</div>
+      </div>
+    </div>
+  );
+}
+
+function FlowReference(){
+  return(
+    <div style={{background:"#04080e",border:`1px solid #2d1f5e`,borderRadius:"10px",padding:"12px",marginBottom:"14px"}}>
+      <div style={{fontSize:"10px",color:C.purple,marginBottom:"8px",letterSpacing:"2px",fontWeight:"bold"}}>⚡ EXECUTION ORDER — HOW THE DATABASE READS YOUR QUERY</div>
+      <div style={{display:"flex",flexWrap:"wrap",gap:"4px",marginBottom:"8px"}}>
+        {EXEC_ORDER.map(e=>(
+          <div key={e.n} style={{background:"#080f1f",border:`1px solid ${e.color}44`,borderRadius:"5px",padding:"4px 8px",fontSize:"10px",display:"flex",alignItems:"center",gap:"5px"}}>
+            <span style={{color:C.dim}}>{e.n}.</span>
+            <span style={{color:e.color,fontWeight:"bold"}}>{e.clause}</span>
+          </div>
+        ))}
+      </div>
+      <div style={{fontSize:"10px",color:"#4b5563",lineHeight:"1.8"}}>
+        💡 You write <span style={{color:C.amber}}>SELECT</span> first but it runs <span style={{color:C.amber,fontWeight:"bold"}}>5th</span> — that's why <span style={{color:C.blue}}>WHERE</span> can't use SELECT aliases, but <span style={{color:"#f472b6"}}>ORDER BY</span> can.<br/>
+        💡 <span style={{color:C.blue}}>WHERE</span> runs before grouping — use <span style={{color:C.green}}>HAVING</span> to filter on aggregates like COUNT() or SUM().
+      </div>
+    </div>
+  );
+}
+
+function SQLMaster({apiKey}){
+  const [phase,setPhase]=useState(0);
+  const [xp,setXp]=useState(0);
+  const [streak,setStreak]=useState(0);
+  const [bestStreak,setBestStreak]=useState(0);
+  const [totalDone,setTotalDone]=useState(0);
+  const [diff,setDiff]=useState(1.5);
+  const [biUnlocked,setBiUnlocked]=useState(false);
+  const [phaseStats,setPhaseStats]=useState(()=>Object.fromEntries(PHASES.map(p=>[p.id,{correct:0,attempts:0}])));
+  const [topicStats,setTopicStats]=useState({});
+  const [question,setQuestion]=useState(null);
+  const [answer,setAnswer]=useState("");
+  const [hints,setHints]=useState([]);
+  const [hintCount,setHintCount]=useState(0);
+  const [mode,setMode]=useState("init");
+  const [evalResult,setEvalResult]=useState(null);
+  const [lastXp,setLastXp]=useState(0);
+  const [showBreak,setShowBreak]=useState(false);
+  const [schemaOpen,setSchemaOpen]=useState(false);
+  const [encouragement,setEncouragement]=useState("");
+  const [trigger,setTrigger]=useState(0);
+  const taRef=useRef(null); const timerRef=useRef(null); const loadingRef=useRef(false);
+
+  const cp=PHASES.find(p=>p.id===phase)||PHASES[0];
+  const cs=phaseStats[phase]||{correct:0,attempts:0};
+  const isMastered=id=>{const s=phaseStats[id]||{correct:0,attempts:0};return s.attempts>=MIN_Q&&s.correct/s.attempts>=MASTERY_REQ;};
+  const allCore=PHASES.filter(p=>p.id>=1&&p.id<=10).every(p=>isMastered(p.id));
+  const progPct=cs.attempts>0?Math.min(100,Math.round(cs.correct/Math.max(cs.attempts,MIN_Q)*100)):0;
+  const mastPct=cs.attempts>0?Math.round(cs.correct/cs.attempts*100):0;
+  const weakTopics=Object.entries(topicStats).filter(([,s])=>s.attempts>=2&&s.correct/s.attempts<0.60).sort(([,a],[,b])=>a.correct/a.attempts-b.correct/b.attempts).slice(0,4);
+  const isFlow=phase===0;
+
+  async function callAPI(sys,msg){
+    const r=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{"Content-Type":"application/json","x-api-key":apiKey,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},body:JSON.stringify({model:MODEL,max_tokens:1000,system:sys,messages:[{role:"user",content:msg}]})});
+    if(!r.ok) throw new Error(`${r.status}`);
+    const data=await r.json();
+    const raw=(data.content[0]?.text||"{}").replace(/```json\s*/g,"").replace(/```\s*/g,"").trim();
+    return JSON.parse(raw);
+  }
+
+  async function loadQuestion(){
+    if(loadingRef.current) return;
+    loadingRef.current=true;
+    if(timerRef.current) clearTimeout(timerRef.current);
+    setMode("loading");setAnswer("");setHints([]);setHintCount(0);setEvalResult(null);setSchemaOpen(false);
+
+    let tp=phase;
+    if(phase>0){
+      const mo=PHASES.filter(p=>p.id!==phase&&p.id>0&&isMastered(p.id));
+      if(mo.length>0&&Math.random()<SPIRAL_CHANCE) tp=mo[Math.floor(Math.random()*mo.length)].id;
+    }
+    const p=PHASES.find(p=>p.id===tp)||PHASES[0];
+    const stats=phaseStats[tp]||{correct:0,attempts:0};
+    const d=Math.round(Math.max(1,Math.min(5,diff)));
+    const wk=Object.entries(topicStats).filter(([,s])=>s.attempts>=2&&s.correct/s.attempts<0.6).map(([t])=>t).slice(0,3).join(", ")||"none";
+    const isBi=tp===11;
+
+    const flowSys=`You are a SQL tutor drilling SQL execution order for an ADHD learner. Every question must tie back to the logical execution sequence.
+
+SQL EXECUTION ORDER (always ground answers in this):
+1. FROM / JOIN  — identify tables; rows exist now
+2. WHERE        — filter rows; NO aliases, NO aggregate functions allowed
+3. GROUP BY     — collapse matching rows into groups
+4. HAVING       — filter groups; aggregate functions ARE allowed
+5. SELECT       — evaluate expressions and column aliases; runs FIFTH
+6. DISTINCT     — eliminate duplicate rows from SELECT output
+7. ORDER BY     — sort; CAN reference SELECT aliases (SELECT already ran)
+8. LIMIT/OFFSET — truncate to N rows
+
+SAMPLE TABLES (use these in query examples):
+country(code, name, continent, population, gnp, lifeexpectancy)
+city(id, name, countrycode, district, population)
+orders(orderid, orderdate, customerid, netamount, totalamount)
+customers(customerid, firstname, lastname, city, country, age, income)
+products(prod_id, category, title, price)
+orderlines(orderlineid, orderid, prod_id, quantity)
+
+QUESTION TYPES — pick one, vary across sessions:
+1. execution-order: What step processes [clause]? Or: order these clauses correctly.
+2. why-broken: Show a SQL snippet with an error (alias in WHERE, aggregate in WHERE, etc). Ask why it errors AND how to fix it.
+3. which-clause: Describe what needs filtering — WHERE or HAVING? Student must explain which step runs when and why.
+4. debug-query: Query runs but gives wrong results. Ask which execution step is causing unexpected behavior and why.
+5. alias-scope: Can alias X be used in clause Y? Why or why not? (Tie to which step runs first.)
+6. choose-approach: Two ways to write a query — which is correct/more efficient based on execution order?
+7. explain-why: "Why can't you do X in Y clause?" — conceptual explanation grounded in execution steps.
+
+RULES:
+- Max 3 sentences for the question. Concrete, specific.
+- ALWAYS include a real query snippet or scenario — not abstract theory.
+- Answer must reference the specific step number and rule.
+- Difficulty 1 = what runs first?; Difficulty 5 = multi-clause execution interaction debugging.
+- Vary question types — don't repeat the same type twice in a row.
+
+Respond ONLY in valid JSON (no markdown):
+{"question":"...","question_type":"...","topic":"...(specific execution concept)...","difficulty":${d},"correct_answer":"...(reference the step number and rule)...","hint1":"...(which step to think about)...","hint2":"...(the rule that step follows)...","explanation":"• Step N: rule\\n• That's why: ...\\n• Common trap: ...\\n• Fix: ..."}`;
+
+    const regSys=`You are a SQL tutor generating questions for an ADHD learner.
+DATABASES:
+${Object.values(DB_SCHEMAS).join("\n")}
+PHASE ${p.id}: ${p.name}
+TOPICS: ${p.topics}
+DIFFICULTY: ${d}/5
+WEAK TOPICS (prioritize): ${wk}
+${isBi?"BI MODE: Frame as real analytics work — KPIs, MoM/YoY, cohort analysis, churn/retention, funnel drop-off.":""}
+RULES: 2-3 sentences max. Real business scenario. Explicit about which columns to show and how to sort.
+Respond ONLY in valid JSON (no markdown):
+{"question":"...","topic":"...","database":"world|store|france","difficulty":1-5,"correct_answer":"...","hint1":"...","hint2":"...","explanation":"3-5 bullet points"}`;
+
+    try{
+      const q=await callAPI(isFlow?flowSys:regSys,`Generate a Phase ${p.id} (${p.name}) question. Difficulty: ${d}/5. Done so far: ${stats.correct}/${stats.attempts}.`);
+      setQuestion(q);
+    }catch{ setQuestion(FALLBACK_Q); }
+    loadingRef.current=false;
+    setMode("asking");
+    setTimeout(()=>taRef.current?.focus(),60);
+  }
+
+  useEffect(()=>{loadQuestion();},[trigger,phase]);
+
+  async function submitAnswer(){
+    if(!answer.trim()||!question||!["asking","wrong"].includes(mode)) return;
+    setMode("checking");
+    const evalSys=isFlow
+      ?`You are a SQL execution order evaluator. CORRECT = demonstrates understanding of the relevant execution step and why. Accept paraphrasing. CLOSE = right idea, missing key step/rule detail. Respond ONLY in valid JSON: {"correct":true|false,"close":true|false,"feedback":"1-2 sentences referencing the specific step","error_detail":"if wrong: which step they misunderstood and the correct rule"}`
+      :`You are a SQL evaluator. CORRECT = logic works even with different formatting. CLOSE = right idea, small fixable mistake. Respond ONLY in valid JSON: {"correct":true|false,"close":true|false,"feedback":"1-2 specific sentences","error_detail":"if wrong: what was wrong"}`;
+    try{
+      const result=await callAPI(evalSys,`Question: ${question.question}\nExpected: ${question.correct_answer}\nStudent: ${answer}`);
+      setEvalResult(result);
+      const topic=question.topic||"general";
+      setTopicStats(prev=>{const ts={...prev};if(!ts[topic])ts[topic]={correct:0,attempts:0};return{...ts,[topic]:{correct:ts[topic].correct+(result.correct?1:0),attempts:ts[topic].attempts+1}};});
+      setPhaseStats(prev=>{
+        const ps={...prev};
+        ps[phase]={correct:ps[phase].correct+(result.correct?1:0),attempts:ps[phase].attempts+1};
+        if(result.correct){
+          const s=ps[phase];
+          if(s.attempts>=MIN_Q&&s.correct/s.attempts>=MASTERY_REQ){
+            if(phase===0||( phase>=1&&phase<10)){timerRef.current=setTimeout(()=>setMode("phaseWin"),1800);}
+            else if(phase===10){
+              const all=PHASES.filter(p=>p.id>=1&&p.id<=10).every(p=>{const px=ps[p.id];return px.attempts>=MIN_Q&&px.correct/px.attempts>=MASTERY_REQ;});
+              if(all){setBiUnlocked(true);timerRef.current=setTimeout(()=>setMode("biWin"),1800);}
+            }
+          }
+        }
+        return ps;
+      });
+      setTotalDone(t=>{const n=t+1;if(n%BREAK_EVERY===0)setShowBreak(true);return n;});
+      if(result.correct){
+        const mult=hintCount===0?1.5:hintCount===1?1.2:1.0;
+        const sBon=streak>=5?1.25:streak>=3?1.1:1;
+        const gain=Math.round(10*(question.difficulty||2)*mult*sBon);
+        setLastXp(gain);setXp(x=>x+gain);
+        setStreak(s=>{const ns=s+1;if(ns>bestStreak)setBestStreak(ns);return ns;});
+        setDiff(d=>Math.min(5,d+0.5));
+        setEncouragement(WINS[Math.floor(Math.random()*WINS.length)]);
+        setMode("correct");
+      }else{setStreak(0);setDiff(d=>Math.max(1,d-0.3));setMode("wrong");}
+    }catch{setMode("asking");}
+  }
+
+  function showHint(){
+    if(!question) return;
+    const nc=hintCount+1;
+    if(nc<=2){setHintCount(nc);setHints(nc===1?[question.hint1]:[question.hint1,question.hint2]);}
+    else{
+      setHints([question.hint1,question.hint2,question.correct_answer]);
+      setHintCount(3);setStreak(0);setDiff(1);
+      const topic=question.topic||"general";
+      setTopicStats(prev=>{const ts={...prev};if(!ts[topic])ts[topic]={correct:0,attempts:0};return{...ts,[topic]:{...ts[topic],attempts:ts[topic].attempts+1}};});
+      setPhaseStats(prev=>({...prev,[phase]:{...prev[phase],attempts:prev[phase].attempts+1}}));
+      setTotalDone(t=>t+1);
+      setMode("revealed");
+    }
+  }
+
+  function switchPhase(np){
+    if(np===11&&!biUnlocked&&!allCore) return;
+    if(timerRef.current) clearTimeout(timerRef.current);
+    setPhase(np);setDiff(np===0?1.5:2);setTrigger(t=>t+1);
+  }
+  function nextQ(){if(timerRef.current)clearTimeout(timerRef.current);setTrigger(t=>t+1);}
+
+  return(
+    <div style={{fontFamily:"'JetBrains Mono',monospace",background:C.bg,minHeight:"100vh",color:C.txt}}>
+
+      {/* TOP BAR */}
+      <div style={{background:C.bg2,borderBottom:`1px solid ${C.bd}`,padding:"10px 16px",display:"flex",alignItems:"center",gap:"10px",flexWrap:"wrap"}}>
+        <div style={{fontSize:"14px",fontWeight:"bold",color:C.blue,letterSpacing:"3px"}}>◈ SQL.MASTER</div>
+        <div style={{marginLeft:"auto",display:"flex",gap:"8px",alignItems:"center",flexWrap:"wrap"}}>
+          {streak>=3&&<span style={{background:"#1a0800",border:"1px solid #c2410c",borderRadius:"20px",padding:"3px 10px",fontSize:"11px",color:"#fb923c"}}>🔥 {streak}{streak>=10?" ON FIRE":streak>=5?" HOT":""}</span>}
+          <span style={{background:"#0f0c00",border:"1px solid #78350f",borderRadius:"20px",padding:"3px 10px",fontSize:"11px",color:C.amber}}>⚡ {xp} XP</span>
+          {bestStreak>0&&<span style={{fontSize:"10px",color:C.dim}}>best: {bestStreak}</span>}
+          <span style={{fontSize:"10px",color:C.dim}}>{totalDone} done</span>
+        </div>
+      </div>
+
+      {/* PHASE TABS */}
+      <div style={{background:C.bg2,borderBottom:`1px solid ${C.bd}`,padding:"8px 16px",display:"flex",gap:"4px",overflowX:"auto"}}>
+        {PHASES.map(p=>{
+          const m=isMastered(p.id);
+          const active=p.id===phase;
+          const locked=p.id===11&&!biUnlocked&&!allCore;
+          const isFlowTab=p.id===0;
+          return(
+            <button key={p.id} onClick={()=>!locked&&switchPhase(p.id)}
+              title={locked?"Complete all 10 core phases first":p.why}
+              style={{padding:"4px 10px",borderRadius:"6px",
+                border:active?`2px solid ${isFlowTab?C.purple:C.blue}`:m?`2px solid ${C.gdk}`:"2px solid transparent",
+                background:active?isFlowTab?"#1a0d3d":"#0f2a4a":m?"#061306":"#0f172a",
+                color:locked?C.dim:m?C.green:active?isFlowTab?C.purple:"#93c5fd":"#6b7280",
+                cursor:locked?"not-allowed":"pointer",fontSize:"11px",whiteSpace:"nowrap",
+                display:"flex",alignItems:"center",gap:"4px"}}>
+              {m?"✓":p.emoji} {p.name}{isFlowTab&&!m?" ★":""}{locked?" 🔒":""}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* PHASE HEADER */}
+      <div style={{background:C.bg3,borderBottom:`1px solid ${C.bd}`,padding:"12px 16px"}}>
+        <div style={{display:"flex",alignItems:"center",gap:"10px",marginBottom:"8px"}}>
+          <span style={{fontSize:"18px"}}>{cp.emoji}</span>
+          <div style={{flex:1}}>
+            <div style={{fontSize:"13px",fontWeight:"bold",color:isFlow?C.purple:"#93c5fd"}}>
+              Phase {phase}: {cp.name}
+              {isMastered(phase)&&<span style={{color:C.green,marginLeft:"8px",fontSize:"10px"}}>✓ MASTERED</span>}
+              {isFlow&&<span style={{background:"#1a0d3d",color:C.purple,marginLeft:"8px",fontSize:"9px",padding:"1px 6px",borderRadius:"4px",border:`1px solid #3d1f5e`}}>START HERE</span>}
+            </div>
+            <div style={{fontSize:"10px",color:"#94a3b8",marginTop:"2px",fontStyle:"italic"}}>{cp.why}</div>
+          </div>
+          <div style={{textAlign:"right",fontSize:"11px"}}>
+            <div style={{color:mastPct>=80?C.green:"#94a3b8"}}>{cs.correct}/{cs.attempts}{cs.attempts>0?` (${mastPct}%)`:""}</div>
+            <div style={{color:C.dim}}>need {MIN_Q}q · 80% to pass</div>
+          </div>
+        </div>
+        <div style={{background:"#0f172a",borderRadius:"4px",height:"5px",overflow:"hidden"}}>
+          <div style={{width:`${progPct}%`,height:"100%",borderRadius:"4px",transition:"width 0.6s ease",
+            background:mastPct>=80?"#16a34a":mastPct>=60?"#d97706":isFlow?C.purple:C.blue}}/>
+        </div>
+        <div style={{display:"flex",justifyContent:"space-between",marginTop:"3px"}}>
+          <span style={{fontSize:"9px",color:C.dim}}>Difficulty: {"★".repeat(Math.round(Math.max(1,Math.min(5,diff))))}{"☆".repeat(5-Math.round(Math.max(1,Math.min(5,diff))))}</span>
+          <span style={{fontSize:"9px",color:mastPct>=80?C.green:C.dim}}>{cs.attempts>=MIN_Q?(mastPct>=80?"✓ Phase mastered!":`${80-mastPct}% gap to pass`):`${Math.max(0,MIN_Q-cs.attempts)} more to qualify`}</span>
+        </div>
+      </div>
+
+      {/* MAIN */}
+      <div style={{maxWidth:"840px",margin:"0 auto",padding:"16px"}}>
+
+        {isFlow&&!["loading","init","phaseWin"].includes(mode)&&<FlowReference/>}
+
+        {mode==="loading"&&(
+          <div style={{textAlign:"center",padding:"80px 20px"}}>
+            <div style={{fontSize:"32px",opacity:0.4,marginBottom:"12px"}}>{isFlow?"🧠":"⚡"}</div>
+            <div style={{color:C.dim,fontSize:"12px"}}>{isFlow?"Generating execution order question...":"Generating question..."}</div>
+          </div>
+        )}
+
+        {["asking","checking","wrong","correct","revealed"].includes(mode)&&question&&(
+          <div>
+            <div style={{background:isFlow?"#0a0714":"#0c1a2e",border:`1px solid ${isFlow?"#2d1f5e":C.bd2}`,borderRadius:"12px",padding:"18px",marginBottom:"14px"}}>
+              <div style={{display:"flex",gap:"6px",marginBottom:"12px",flexWrap:"wrap"}}>
+                {isFlow&&<span style={{background:"#1a0d3d",color:C.purple,padding:"2px 8px",borderRadius:"4px",fontSize:"10px",border:"1px solid #3d1f5e"}}>🧠 EXECUTION ORDER</span>}
+                <span style={{background:"#061a06",color:"#86efac",padding:"2px 8px",borderRadius:"4px",fontSize:"10px",border:"1px solid #166534"}}>{question.topic||"query flow"}</span>
+                <span style={{background:"#1c1000",color:C.amber,padding:"2px 8px",borderRadius:"4px",fontSize:"10px",border:"1px solid #78350f"}}>{"★".repeat(question.difficulty||2)}{"☆".repeat(5-(question.difficulty||2))}</span>
+              </div>
+              <div style={{fontSize:"14px",lineHeight:"1.8",color:"#cbd5e1",marginBottom:"14px"}}>{question.question}</div>
+              {!isFlow&&(
+                <>
+                  <button onClick={()=>setSchemaOpen(o=>!o)} style={{background:"none",border:`1px solid ${C.bd}`,borderRadius:"6px",color:C.muted,padding:"3px 10px",cursor:"pointer",fontSize:"10px",fontFamily:"inherit"}}>
+                    {schemaOpen?"▼":"▶"} Schema — {(question.database||"world").toUpperCase()}
+                  </button>
+                  {schemaOpen&&<pre style={{fontSize:"10px",color:"#4b5563",marginTop:"10px",overflowX:"auto",whiteSpace:"pre-wrap",lineHeight:"1.7",borderTop:`1px solid ${C.bd}`,paddingTop:"10px"}}>{DB_SCHEMAS[question.database]||DB_SCHEMAS.world}</pre>}
+                </>
+              )}
+            </div>
+
+            {hints.length>0&&(
+              <div style={{marginBottom:"14px"}}>
+                {hints.map((h,i)=>(
+                  <div key={i} style={{background:i===2?"#120404":"#120e00",border:`1px solid ${i===2?C.rdk:"#78350f"}`,borderRadius:"8px",padding:"10px 14px",marginBottom:"6px",fontSize:"12px",color:i===2?"#fca5a5":"#fde68a",lineHeight:"1.6"}}>
+                    <strong>{i===0?"💡 Hint 1: ":i===1?"💡 Hint 2: ":"🔓 Answer: "}</strong>{h}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {["asking","checking","wrong"].includes(mode)&&(
+              <div style={{marginBottom:"14px"}}>
+                <div style={{fontSize:"10px",color:C.muted,marginBottom:"5px"}}>
+                  ✏️ YOUR ANSWER &nbsp;·&nbsp; <span style={{color:C.dim}}>Ctrl+Enter to submit</span>
+                </div>
+                <textarea ref={taRef} value={answer} onChange={e=>setAnswer(e.target.value)}
+                  onKeyDown={e=>{if((e.ctrlKey||e.metaKey)&&e.key==="Enter")submitAnswer();}}
+                  placeholder={isFlow?"Explain which execution step applies and why...":"Write your SQL query here..."}
+                  rows={isFlow?3:5} disabled={mode==="checking"}
+                  style={{width:"100%",background:"#04080e",border:`1px solid ${mode==="wrong"?C.rdk:isFlow?"#2d1f5e":C.bd}`,borderRadius:"8px",padding:"12px",color:C.txt,fontFamily:"inherit",fontSize:"13px",resize:"vertical",outline:"none",lineHeight:"1.7",opacity:mode==="checking"?0.6:1}}/>
+              </div>
+            )}
+
+            {["correct","wrong","revealed"].includes(mode)&&evalResult&&(
+              <div style={{background:mode==="correct"?"#040d04":"#0d0404",border:`1px solid ${mode==="correct"?C.gdk:C.rdk}`,borderRadius:"10px",padding:"14px",marginBottom:"14px"}}>
+                <div style={{fontWeight:"bold",color:mode==="correct"?C.green:C.red,marginBottom:"8px",fontSize:"14px"}}>
+                  {mode==="correct"?`${encouragement} +${lastXp} XP${streak>=3?" 🔥":""}` : "❌ Not quite"}
+                </div>
+                <div style={{fontSize:"12px",color:"#94a3b8",lineHeight:"1.6"}}>{evalResult.feedback}</div>
+                {mode!=="correct"&&evalResult.error_detail&&<div style={{fontSize:"11px",color:"#6b7280",borderTop:"1px solid #1a0606",paddingTop:"8px",marginTop:"8px"}}>{evalResult.error_detail}</div>}
+                {mode==="wrong"&&evalResult.close&&<div style={{fontSize:"11px",color:"#d97706",marginTop:"6px"}}>⚡ Close! Review and try again.</div>}
+              </div>
+            )}
+
+            {mode==="revealed"&&question.explanation&&(
+              <div style={{background:C.bg2,border:`1px solid ${C.bd}`,borderRadius:"10px",padding:"14px",marginBottom:"14px"}}>
+                <div style={{color:"#60a5fa",fontWeight:"bold",fontSize:"11px",marginBottom:"8px"}}>
+                  📚 {isFlow?"EXECUTION ORDER BREAKDOWN:":"BREAKDOWN:"}
+                </div>
+                <pre style={{fontSize:"11px",color:"#64748b",whiteSpace:"pre-wrap",lineHeight:"1.9",fontFamily:"inherit",margin:0}}>{question.explanation}</pre>
+                <div style={{marginTop:"12px",padding:"8px",background:"#080f1f",borderRadius:"6px",border:`1px solid #1e3050`}}>
+                  <div style={{fontSize:"10px",color:C.muted,marginBottom:"4px"}}>Correct Answer:</div>
+                  <code style={{fontSize:"12px",color:"#86efac"}}>{question.correct_answer}</code>
+                </div>
+                {isFlow&&(
+                  <div style={{marginTop:"10px",padding:"8px",background:"#080414",borderRadius:"6px",border:`1px solid #2d1f5e`}}>
+                    <div style={{fontSize:"10px",color:C.purple,marginBottom:"6px",fontWeight:"bold"}}>⚡ EXECUTION ORDER:</div>
+                    <div style={{display:"flex",flexWrap:"wrap",gap:"4px"}}>
+                      {EXEC_ORDER.map(e=><span key={e.n} style={{fontSize:"9px",color:e.color,background:"#060c18",border:`1px solid ${e.color}33`,borderRadius:"4px",padding:"2px 6px"}}>{e.n}. {e.clause}</span>)}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{display:"flex",gap:"8px",flexWrap:"wrap",alignItems:"center"}}>
+              {["asking","wrong"].includes(mode)&&(
+                <>
+                  <button onClick={submitAnswer} disabled={!answer.trim()||mode==="checking"}
+                    style={{...btn(answer.trim()?"#1d4ed8":"#0f172a",answer.trim()?"white":C.dim),cursor:answer.trim()?"pointer":"not-allowed"}}>
+                    {mode==="checking"?"Checking...":"Submit ⏎"}
+                  </button>
+                  {hintCount<3&&(
+                    <button onClick={showHint}
+                      style={{...btn(hintCount===2?"#2d0606":"#120e00",hintCount===2?"#fca5a5":"#fde68a",`1px solid ${hintCount===2?C.rdk:"#78350f"}`),fontWeight:"normal"}}>
+                      {hintCount===0?"💡 Hint 1":hintCount===1?"💡 Hint 2":"🔓 Reveal Answer"}
+                    </button>
+                  )}
+                  <span style={{fontSize:"10px",color:C.dim}}>{3-hintCount} hint{3-hintCount!==1?"s":""} left</span>
+                </>
+              )}
+              {["correct","revealed"].includes(mode)&&(
+                <button onClick={nextQ} style={btn(mode==="correct"?"#15803d":"#1e293b","white")}>Next Question →</button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {mode==="phaseWin"&&(
+          <div style={{textAlign:"center",padding:"60px 20px"}}>
+            <div style={{fontSize:"52px",marginBottom:"12px"}}>🏆</div>
+            <div style={{fontSize:"20px",fontWeight:"bold",color:C.amber,marginBottom:"8px"}}>
+              {phase===0?"Query Flow Mastered!":"Phase "+phase+" Mastered!"}
+            </div>
+            <div style={{color:"#6b7280",marginBottom:"4px",fontSize:"13px"}}>
+              {phase===0?"SQL execution order is locked in. Every phase ahead will click faster because of this foundation.":"You've locked in "+cp.name+"."}
+            </div>
+            <div style={{fontSize:"11px",color:C.dim,marginBottom:"24px"}}>
+              {phase===0?"Now move to Phase 1 — you'll start seeing WHY queries work the way they do.":`${PHASES.filter(p=>p.id>=1&&isMastered(p.id)).length}/10 core phases complete`}
+            </div>
+            <div style={{display:"flex",gap:"10px",justifyContent:"center",flexWrap:"wrap"}}>
+              {phase===0&&<button onClick={()=>switchPhase(1)} style={btn("#1d4ed8","white")}>Start Phase 1: SELECT →</button>}
+              {phase>0&&phase<10&&<button onClick={()=>switchPhase(phase+1)} style={btn("#1d4ed8","white")}>Next: {PHASES.find(p=>p.id===phase+1)?.name} →</button>}
+              <button onClick={nextQ} style={{...btn("#1e293b","#94a3b8",`1px solid ${C.bd}`),fontWeight:"normal"}}>Keep Drilling Phase {phase}</button>
+            </div>
+          </div>
+        )}
+
+        {mode==="biWin"&&(
+          <div style={{textAlign:"center",padding:"60px 20px"}}>
+            <div style={{fontSize:"52px",marginBottom:"12px"}}>💼</div>
+            <div style={{fontSize:"20px",fontWeight:"bold",color:C.amber,marginBottom:"8px"}}>BI Mode Unlocked!</div>
+            <div style={{color:"#6b7280",fontSize:"13px",marginBottom:"8px"}}>All 10 core SQL phases mastered.</div>
+            <div style={{color:C.dim,fontSize:"12px",lineHeight:"1.8",maxWidth:"400px",margin:"0 auto 24px"}}>
+              You've proven you can write SQL. Now think like a data analyst — KPIs, cohort analysis, churn, YoY growth, funnel analysis, and data modeling.
+            </div>
+            <button onClick={()=>switchPhase(11)} style={btn("#92400e","white")}>Enter BI Mode ★</button>
+          </div>
+        )}
+
+        {weakTopics.length>0&&!["phaseWin","biWin","loading","init"].includes(mode)&&(
+          <div style={{marginTop:"20px",background:C.bg2,border:`1px solid ${C.bd}`,borderRadius:"10px",padding:"12px"}}>
+            <div style={{fontSize:"10px",color:C.muted,marginBottom:"8px"}}>🎯 FOCUS AREAS — AI will serve you more of these:</div>
+            <div style={{display:"flex",gap:"6px",flexWrap:"wrap"}}>
+              {weakTopics.map(([topic,s])=>(
+                <span key={topic} style={{background:"#120800",border:"1px solid #7c2d12",borderRadius:"6px",padding:"3px 8px",fontSize:"10px",color:"#fb923c"}}>
+                  {topic} — {Math.round(s.correct/s.attempts*100)}%
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {showBreak&&(
+        <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.78)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:200}}>
+          <div style={{background:C.bg3,border:`1px solid ${C.blue}`,borderRadius:"16px",padding:"32px",maxWidth:"320px",textAlign:"center"}}>
+            <div style={{fontSize:"44px",marginBottom:"10px"}}>🧠</div>
+            <div style={{fontSize:"16px",fontWeight:"bold",color:"#60a5fa",marginBottom:"8px"}}>ADHD Check-In</div>
+            <div style={{color:"#94a3b8",fontSize:"12px",lineHeight:"1.8",marginBottom:"20px"}}>
+              {totalDone} questions answered. Take 5 minutes.<br/>Stand up, hydrate, breathe.<br/><br/>
+              Your ADHD brain consolidates during breaks — this is how the learning actually sticks.
+            </div>
+            <div style={{display:"flex",gap:"8px",justifyContent:"center"}}>
+              <button onClick={()=>setShowBreak(false)} style={btn("#1d4ed8","white")}>Took a break ✓</button>
+              <button onClick={()=>setShowBreak(false)} style={{...btn("#0f172a","#6b7280"),border:`1px solid ${C.bd}`,fontWeight:"normal",fontSize:"12px"}}>Skip</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function App(){
+  const [apiKey,setApiKey]=useState(null);
+  return apiKey?<SQLMaster apiKey={apiKey}/>:<ApiKeyScreen onKey={setApiKey}/>;
+}
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
